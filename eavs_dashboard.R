@@ -8,8 +8,12 @@ library(plotly)
 library(dplyr)
 library(ggplot2)
 library(leaflet)
+library(leaflet.extras)
 library(readr)
 library(scales)
+library(tidyr)
+library(sf)
+library(jsonlite)
 
 # Load the cleaned data (assumes data preparation script has been run)
 load_dashboard_data <- function() {
@@ -20,11 +24,19 @@ load_dashboard_data <- function() {
   }
   
   cat("Loading dashboard data...\n")
-  
+
+  # Use enhanced data if it exists (produced by demographic_prep.R)
+  jurisdiction_file <- if (file.exists(file.path(data_dir, "jurisdiction_data_enhanced.csv"))) {
+    cat("Enhanced jurisdiction data found – loading demographic layer.\n")
+    file.path(data_dir, "jurisdiction_data_enhanced.csv")
+  } else {
+    cat("No enhanced data found. Run demographic_prep.R to add demographics.\n")
+    file.path(data_dir, "jurisdiction_data.csv")
+  }
+
   # Load with error handling
   tryCatch({
-    jurisdiction_data <- read_csv(file.path(data_dir, "jurisdiction_data.csv"), 
-                                  show_col_types = FALSE)
+    jurisdiction_data <- read_csv(jurisdiction_file, show_col_types = FALSE)
     
     # Debug: Check column names
     cat("Jurisdiction data columns (first 10):\n")
@@ -76,6 +88,7 @@ ui <- dashboardPage(
   
   dashboardSidebar(
     sidebarMenu(
+      id = "tabs",
       menuItem("Overview", tabName = "overview", icon = icon("chart-line")),
       menuItem("Registration", tabName = "registration", icon = icon("user-plus")),
       menuItem("Turnout Analysis", tabName = "turnout", icon = icon("vote-yea")),
@@ -353,7 +366,10 @@ ui <- dashboardPage(
                   valueBoxOutput("jurisdiction_mail_rate", width = 3),
                   valueBoxOutput("jurisdiction_size_category", width = 3)
                 ),
-                
+
+                # Demographics row — only visible when enhanced data is loaded
+                uiOutput("jurisdiction_demographics_row"),
+
                 fluidRow(
                   box(
                     title = "Registration Details", status = "primary", solidHeader = TRUE,
@@ -1052,6 +1068,101 @@ server <- function(input, output, session) {
     })
   })
 
+  # Demographic row – renders only if enhanced data columns exist
+  output$jurisdiction_demographics_row <- renderUI({
+    cat("=== RENDERING DEMOGRAPHICS ROW ===\n")
+    tryCatch({
+      juris <- selected_jurisdiction()
+      req(juris)
+
+      demo_cols <- c("population", "rucc_code", "rurality_category",
+                     "median_household_income", "pct_bachelors_plus",
+                     "median_age", "pct_65plus", "registration_rate")
+      available  <- intersect(demo_cols, names(juris))
+
+      if (length(available) == 0) {
+        # Offer a gentle prompt rather than a blank row
+        return(fluidRow(
+          column(12,
+            div(
+              style = "background:#fff8e1;border-left:4px solid #f0ad4e;
+                       padding:10px 15px;margin:0 15px 10px;border-radius:3px;",
+              icon("info-circle"), " ",
+              strong("Demographic data not yet loaded."),
+              " Run ",
+              code("demographic_prep.R"),
+              " after setting your Census API key to add population,
+               rurality, income, education and age context."
+            )
+          )
+        ))
+      }
+
+      # Helper to pull a value safely
+      val <- function(col, fmt = "number", suffix = "") {
+        if (!col %in% names(juris) || is.na(juris[[col]])) return("N/A")
+        v <- juris[[col]]
+        switch(fmt,
+          number  = paste0(format(round(as.numeric(v)), big.mark = ","), suffix),
+          decimal = paste0(round(as.numeric(v), 1), suffix),
+          as.character(v)
+        )
+      }
+
+      boxes <- tagList()
+
+      if ("population" %in% available)
+        boxes <- tagList(boxes, valueBox(
+          val("population"), "Total Population",
+          icon("city"), color = "navy", width = 3))
+
+      if ("rurality_category" %in% available)
+        boxes <- tagList(boxes, valueBox(
+          val("rurality_category", "text"),
+          paste0("Rurality",
+                 if ("rucc_code" %in% available && !is.na(juris$rucc_code))
+                   paste0(" (RUCC ", juris$rucc_code, ")")
+                 else ""),
+          icon("tree"), color = "olive", width = 3))
+
+      if ("median_household_income" %in% available)
+        boxes <- tagList(boxes, valueBox(
+          paste0("$", val("median_household_income", "number")),
+          "Median Household Income",
+          icon("dollar-sign"), color = "teal", width = 3))
+
+      if ("pct_bachelors_plus" %in% available)
+        boxes <- tagList(boxes, valueBox(
+          val("pct_bachelors_plus", "decimal", "%"),
+          "Bachelor's Degree or Higher",
+          icon("graduation-cap"), color = "maroon", width = 3))
+
+      if ("registration_rate" %in% available)
+        boxes <- tagList(boxes, valueBox(
+          val("registration_rate", "decimal", "%"),
+          "Registration Rate (of Population)",
+          icon("id-card"), color = "blue", width = 3))
+
+      if ("median_age" %in% available)
+        boxes <- tagList(boxes, valueBox(
+          val("median_age", "decimal"),
+          "Median Age",
+          icon("birthday-cake"), color = "orange", width = 3))
+
+      if ("pct_65plus" %in% available)
+        boxes <- tagList(boxes, valueBox(
+          val("pct_65plus", "decimal", "%"),
+          "Population 65+",
+          icon("user-plus"), color = "yellow", width = 3))
+
+      fluidRow(boxes)
+
+    }, error = function(e) {
+      cat("ERROR in jurisdiction_demographics_row:", e$message, "\n")
+      NULL
+    })
+  })
+
   # Registration details table
   output$jurisdiction_registration_table <- renderTable({
     cat("=== RENDERING JURISDICTION REGISTRATION TABLE ===\n")
@@ -1279,21 +1390,36 @@ server <- function(input, output, session) {
         return()
       }
 
-      cat("Target region:", target_region, "Target size category:", target_size_category, "\n")
+      target_rucc         <- if ("rucc_code" %in% names(juris)) juris$rucc_code else NA
+      target_rurality     <- if ("rurality_category" %in% names(juris)) juris$rurality_category else NA
+      has_rucc            <- !is.na(target_rucc)
 
-      # Find jurisdictions in same region and size category
+      cat("Target region:", target_region, "| Size:", target_size_category,
+          "| RUCC:", ifelse(has_rucc, target_rucc, "N/A"), "\n")
+
+      # Find jurisdictions in same region/size/RUCC category
+      # RUCC is a stronger signal when available — score it higher
       similar <- data()$jurisdiction %>%
         filter(fips_code != juris$fips_code) %>%
         mutate(
-          region_match = ifelse(!is.na(region) & !is.na(target_region) & region == target_region, 1, 0),
-          size_match = ifelse(!is.na(jurisdiction_size) & !is.na(target_size_category) &
-                             jurisdiction_size == target_size_category, 1, 0),
-          match_score = region_match + size_match
+          region_match   = ifelse(!is.na(region) & !is.na(target_region) &
+                                  region == target_region, 1, 0),
+          size_match     = ifelse(!is.na(jurisdiction_size) & !is.na(target_size_category) &
+                                  jurisdiction_size == target_size_category, 1, 0),
+          rucc_match     = if (has_rucc && "rucc_code" %in% names(.))
+                             ifelse(!is.na(rucc_code) & rucc_code == target_rucc, 2, 0)
+                           else 0,
+          rurality_match = if (!is.na(target_rurality) && "rurality_category" %in% names(.))
+                             ifelse(!is.na(rurality_category) & rurality_category == target_rurality, 1, 0)
+                           else 0,
+          match_score    = region_match + size_match + rucc_match + rurality_match
         ) %>%
         filter(match_score > 0) %>%
         arrange(desc(match_score), jurisdiction_name) %>%
         head(10) %>%
-        select(fips_code, jurisdiction_name, state_abbr, region, jurisdiction_size, a1a, turnout_rate, match_score)
+        select(fips_code, jurisdiction_name, state_abbr, region, jurisdiction_size,
+               any_of("rurality_category"), any_of("rucc_code"),
+               a1a, turnout_rate, match_score)
 
       cat("Found", nrow(similar), "similar jurisdictions by demographics\n")
 
@@ -1414,8 +1540,12 @@ server <- function(input, output, session) {
       })
     } else if (method == "demographics") {
       jurisdiction_items <- lapply(1:nrow(similar), function(i) {
-        fips <- similar$fips_code[i]
+        fips  <- similar$fips_code[i]
         state <- similar$state_abbr[i]
+        rucc_label <- if ("rucc_code" %in% names(similar) && !is.na(similar$rucc_code[i]))
+          paste0(" | RUCC ", similar$rucc_code[i]) else ""
+        rurality_label <- if ("rurality_category" %in% names(similar) && !is.na(similar$rurality_category[i]))
+          similar$rurality_category[i] else similar$region[i]
         tags$div(
           class = "similar-jurisdiction-item",
           style = "padding: 5px; border-bottom: 1px solid #eee;",
@@ -1423,9 +1553,7 @@ server <- function(input, output, session) {
                            fips, state),
           tags$strong(paste0(similar$jurisdiction_name[i], ", ", similar$state_abbr[i])),
           tags$br(),
-          tags$small(
-            paste0(similar$region[i], " | ", similar$jurisdiction_size[i])
-          )
+          tags$small(paste0(rurality_label, rucc_label, " | ", similar$jurisdiction_size[i]))
         )
       })
     } else if (method == "performance") {
@@ -1487,87 +1615,172 @@ server <- function(input, output, session) {
   # INTERACTIVE MAP FUNCTIONALITY
   # ============================================================================
 
-  # Render the leaflet map
+  # Load county GeoJSON once at startup
+  counties_geo <- reactive({
+    cat("=== LOADING COUNTY GEOJSON ===\n")
+    tryCatch({
+      geo_path <- "raw_data/counties.geojson"
+      if (!file.exists(geo_path)) {
+        cat("GeoJSON not found at:", geo_path, "\n")
+        return(NULL)
+      }
+      geo <- sf::st_read(geo_path, quiet = TRUE)
+      cat("GeoJSON loaded:", nrow(geo), "counties\n")
+      return(geo)
+    }, error = function(e) {
+      cat("ERROR loading GeoJSON:", e$message, "\n")
+      return(NULL)
+    })
+  })
+
+  # Helper: build joined sf object for a given metric
+  build_map_data <- function(metric) {
+    geo  <- counties_geo()
+    juris <- data()$jurisdiction
+    if (is.null(geo) || is.null(juris)) return(NULL)
+
+    juris_slim <- juris %>%
+      mutate(fips_5 = substr(fips_code, 1, 5)) %>%
+      select(fips_5, fips_code, jurisdiction_name, state_abbr,
+             a1a, turnout_rate, mail_return_rate, jurisdiction_size,
+             any_of("rucc_code"), any_of("population")) %>%
+      group_by(fips_5) %>%
+      slice(1) %>%
+      ungroup()
+
+    geo %>% left_join(juris_slim, by = c("id" = "fips_5"))
+  }
+
+  # Map metric label helper
+  metric_label <- function(metric) {
+    switch(metric,
+      turnout_rate      = "Turnout Rate (%)",
+      mail_return_rate  = "Mail Return Rate (%)",
+      registration_rate = "Registration Rate (%)",
+      jurisdiction_size = "Jurisdiction Size",
+      metric
+    )
+  }
+
+  # Render the initial map
   output$jurisdiction_map <- renderLeaflet({
     cat("=== RENDERING JURISDICTION MAP ===\n")
     tryCatch({
-      if (is.null(data()) || is.null(data()$jurisdiction)) {
-        cat("No jurisdiction data available for map\n")
-        return(leaflet() %>% addTiles())
-      }
-
-      # Create a basic map centered on US
-      map <- leaflet() %>%
-        setView(lng = -98.5795, lat = 39.8283, zoom = 4) %>%
-        addTiles() %>%
-        addProviderTiles(providers$CartoDB.Positron)
-
-      cat("Basic map created\n")
-      return(map)
-
+      leaflet() %>%
+        addProviderTiles(providers$CartoDB.Positron) %>%
+        setView(lng = -98.58, lat = 39.83, zoom = 4)
     }, error = function(e) {
-      cat("ERROR creating map:", e$message, "\n")
+      cat("ERROR creating base map:", e$message, "\n")
       leaflet() %>% addTiles()
     })
   })
 
-  # Update map when metric selection changes
+  # Update map polygons whenever metric or data changes
   observe({
-    cat("=== UPDATING MAP WITH METRIC ===\n")
+    cat("=== UPDATING MAP POLYGONS ===\n")
     tryCatch({
-      req(input$map_metric)
+      req(input$map_metric, data()$jurisdiction, counties_geo())
 
-      if (is.null(data()) || is.null(data()$jurisdiction)) {
-        cat("No data for map update\n")
-        return()
-      }
+      metric  <- input$map_metric
+      geo_df  <- build_map_data(metric)
+      if (is.null(geo_df)) return()
 
-      metric <- input$map_metric
-      cat("Selected metric:", metric, "\n")
+      vals <- geo_df[[metric]]
 
-      # Prepare data for mapping
-      map_data <- data()$jurisdiction %>%
-        filter(!is.na(!!sym(metric)))
-
-      if (nrow(map_data) == 0) {
-        cat("No data available for metric:", metric, "\n")
-        return()
-      }
-
-      # For now, we'll create a simple state-level aggregation
-      # Note: To map actual jurisdictions, we'd need geographic boundary files (shapefiles)
-      state_data <- map_data %>%
-        group_by(state_abbr, state_full) %>%
-        summarise(
-          avg_metric = mean(!!sym(metric), na.rm = TRUE),
-          jurisdictions = n(),
-          .groups = "drop"
+      if (metric == "jurisdiction_size") {
+        size_levels <- c("Very Small", "Small", "Medium", "Large", "Very Large")
+        geo_df$size_ordered <- factor(geo_df$jurisdiction_size, levels = size_levels)
+        pal <- colorFactor(
+          palette = c("#d0efff","#7ecfff","#f5a623","#e05c2c","#cc092f"),
+          domain = size_levels, na.color = "#e0e0e0"
         )
+        fill_color <- ~pal(size_ordered)
+        legend_vals <- ~size_ordered
+      } else {
+        pal <- colorNumeric(
+          palette = c("#fff7ec","#fee8c8","#fdd49e","#fdbb84",
+                      "#fc8d59","#ef6548","#d7301f","#b30000","#7f0000"),
+          domain = vals, na.color = "#e0e0e0"
+        )
+        fill_color <- pal(vals)
+        legend_vals <- vals
+      }
 
-      cat("Map data prepared with", nrow(state_data), "states\n")
+      labels <- sprintf(
+        "<strong>%s, %s</strong><br/>%s: %s<br/><small>Click to view full profile</small>",
+        ifelse(is.na(geo_df$jurisdiction_name), geo_df$NAME, geo_df$jurisdiction_name),
+        ifelse(is.na(geo_df$state_abbr),        "",          geo_df$state_abbr),
+        metric_label(metric),
+        ifelse(is.na(vals), "N/A",
+               ifelse(metric == "jurisdiction_size",
+                      as.character(vals),
+                      paste0(round(as.numeric(vals), 1),
+                             ifelse(grepl("rate", metric), "%", ""))))
+      )
 
-      # Create popup text
-      state_data <- state_data %>%
-        mutate(
-          popup_text = paste0(
-            "<strong>", state_full, "</strong><br>",
-            "Jurisdictions: ", jurisdictions, "<br>",
-            "Average ", gsub("_", " ", metric), ": ",
-            round(avg_metric, 1),
-            ifelse(grepl("rate", metric), "%", "")
+      leafletProxy("jurisdiction_map", data = geo_df) %>%
+        clearShapes() %>%
+        clearControls() %>%
+        addPolygons(
+          fillColor   = fill_color,
+          fillOpacity = 0.75,
+          color       = "#555",
+          weight      = 0.4,
+          popup       = labels,
+          layerId     = ~id,
+          highlightOptions = highlightOptions(
+            weight = 2, color = "#cc092f",
+            fillOpacity = 0.95, bringToFront = TRUE
           )
+        ) %>%
+        addLegend(
+          position  = "bottomright",
+          pal       = pal,
+          values    = legend_vals,
+          title     = metric_label(metric),
+          opacity   = 0.8
         )
 
-      # Note: Without state boundary shapefiles, we can't draw the actual states
-      # This is a placeholder that shows we'd need additional geographic data
-      cat("Map update complete (note: geographic boundaries not yet implemented)\n")
-
+      cat("Map updated for metric:", metric, "\n")
     }, error = function(e) {
-      cat("ERROR updating map:", e$message, "\n")
+      cat("ERROR updating map polygons:", e$message, "\n")
     })
   })
 
-  cat("=== MAP FUNCTIONALITY ADDED ===\n")
+  # Handle county click → navigate to Jurisdiction Profile tab
+  observeEvent(input$jurisdiction_map_shape_click, {
+    cat("=== MAP COUNTY CLICKED ===\n")
+    tryCatch({
+      click  <- input$jurisdiction_map_shape_click
+      req(click$id)
+
+      fips_5 <- click$id
+      cat("Clicked FIPS:", fips_5, "\n")
+
+      match <- data()$jurisdiction %>%
+        filter(substr(fips_code, 1, 5) == fips_5) %>%
+        slice(1)
+
+      if (nrow(match) == 0) {
+        cat("No jurisdiction found for FIPS:", fips_5, "\n")
+        return()
+      }
+
+      cat("Navigating to:", match$jurisdiction_name, match$state_abbr, "\n")
+
+      # Switch to Jurisdiction Profile tab
+      updateTabItems(session, "tabs", "jurisdiction_profile")
+
+      # Update state then jurisdiction dropdowns
+      updateSelectInput(session, "profile_state",        selected = match$state_abbr)
+      updateSelectInput(session, "profile_jurisdiction", selected = match$fips_code)
+
+    }, error = function(e) {
+      cat("ERROR handling map click:", e$message, "\n")
+    })
+  })
+
+  cat("=== MAP FUNCTIONALITY COMPLETE ===\n")
 
   # ============================================================================
   # End of Map Implementation
